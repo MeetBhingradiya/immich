@@ -1,11 +1,19 @@
 import { NotFoundException, StreamableFile } from '@nestjs/common';
 import { NextFunction, Response } from 'express';
 import { access, constants } from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
 import { basename, extname } from 'node:path';
 import { promisify } from 'node:util';
 import { CacheControl } from 'src/enum.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import { ImmichReadStream } from 'src/repositories/storage.repository.js';
+import {
+  DecryptedRangeStream,
+  getPlaintextLength,
+  isImmcFile,
+  parseRange,
+  resolveKEKForHeader,
+} from 'src/utils/immich-crypto.js';
 import { onRouteError } from 'src/utils/logger.js';
 
 export function getFileNameWithoutExtension(path: string): string {
@@ -68,6 +76,48 @@ export const sendFile = async (
     res.header('Content-Type', file.contentType);
     if (file.fileName) {
       res.header('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(file.fileName)}`);
+    }
+
+    if (await isImmcFile(file.path)) {
+      const stat = await fsPromises.stat(file.path);
+      const plainLength = getPlaintextLength(stat.size);
+      res.header('Accept-Ranges', 'bytes');
+
+      const rangeHeader = (res.req?.headers?.range as string | undefined) || undefined;
+      const range = parseRange(rangeHeader, plainLength);
+
+      if (range && 'invalid' in range && range.invalid) {
+        res.status(416);
+        res.header('Content-Range', `bytes */${plainLength}`);
+        res.end();
+        return;
+      }
+
+      const start = range ? range.start : 0;
+      const end = range ? range.end : plainLength - 1;
+      if (range) {
+        res.status(206);
+        res.header('Content-Range', `bytes ${start}-${end}/${plainLength}`);
+        res.header('Content-Length', String(end - start + 1));
+      } else {
+        res.status(200);
+        res.header('Content-Length', String(plainLength));
+      }
+
+      const stream = new DecryptedRangeStream({
+        filepath: file.path,
+        start,
+        end,
+        kekOrResolveFn: (header) => resolveKEKForHeader(header, file.path),
+      });
+      stream.on('error', (err) => {
+        logger?.error(`[DecryptedRangeStream Error] ${err.message}`);
+        if (!res.headersSent) res.status(500).end();
+        else res.destroy(err);
+      });
+      res.on('close', () => stream.destroy());
+      stream.pipe(res);
+      return;
     }
 
     return await _sendFile(file.path, { dotfiles: 'allow' });

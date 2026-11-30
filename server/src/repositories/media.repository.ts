@@ -4,8 +4,10 @@ import ffmpeg, { FfprobeData, FfprobeStream } from 'fluent-ffmpeg';
 import { camelCase, upperFirst } from 'lodash-es';
 import { Duration } from 'luxon';
 import { spawn } from 'node:child_process';
+import { createReadStream, createWriteStream, existsSync, unlinkSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import sharp, { Sharp } from 'sharp';
 import { ORIENTATION_TO_SHARP_ROTATION } from 'src/constants.js';
 import { Exif } from 'src/database.js';
@@ -37,6 +39,7 @@ import type {
   VideoInfo,
   VideoPacketInfo,
 } from 'src/types.js';
+import { createDecryptStream, isImmcFileSync, resolveKEKForHeader } from 'src/utils/immich-crypto.js';
 import { handlePromiseError } from 'src/utils/misc.js';
 import { createAffineMatrix } from 'src/utils/transform.js';
 
@@ -395,42 +398,62 @@ export class MediaRepository {
     });
   }
 
-  transcode(input: string, output: string | Writable, options: TranscodeCommand): Promise<void> {
-    if (!options.twoPass) {
-      return new Promise((resolve, reject) => {
-        this.configureFfmpegCall(input, output, options)
-          .on('error', reject)
-          .on('end', () => resolve())
-          .run();
-      });
+  async transcode(input: string, output: string | Writable, options: TranscodeCommand): Promise<void> {
+    let actualInput = input;
+    const tempDecPath = typeof output === 'string' ? `${output}.dec_temp.mp4` : null;
+    let isTempDecrypted = false;
+
+    if (typeof input === 'string' && tempDecPath && isImmcFileSync(input)) {
+      this.logger.log(`Decrypting IMMC source for transcoding: ${input}`);
+      const decStream = createDecryptStream((header) => resolveKEKForHeader(header, input));
+      await pipeline(createReadStream(input), decStream, createWriteStream(tempDecPath));
+      actualInput = tempDecPath;
+      isTempDecrypted = true;
     }
 
-    if (typeof output !== 'string') {
-      throw new TypeError('Two-pass transcoding does not support writing to a stream');
-    }
-
-    // two-pass allows for precise control of bitrate at the cost of running twice
-    // recommended for vp9 for better quality and compression
-    return new Promise((resolve, reject) => {
-      // first pass output is not saved as only the .log file is needed
-      this.configureFfmpegCall(input, '/dev/null', options)
-        .addOptions('-pass', '1')
-        .addOptions('-passlogfile', output)
-        .addOptions('-f null')
-        .on('error', reject)
-        .on('end', () => {
-          // second pass
-          this.configureFfmpegCall(input, output, options)
-            .addOptions('-pass', '2')
-            .addOptions('-passlogfile', output)
+    try {
+      if (!options.twoPass) {
+        return await new Promise((resolve, reject) => {
+          this.configureFfmpegCall(actualInput, output, options)
             .on('error', reject)
-            .on('end', () => handlePromiseError(fs.unlink(`${output}-0.log`), this.logger))
-            .on('end', () => handlePromiseError(fs.rm(`${output}-0.log.mbtree`, { force: true }), this.logger))
             .on('end', () => resolve())
             .run();
-        })
-        .run();
-    });
+        });
+      }
+
+      if (typeof output !== 'string') {
+        throw new TypeError('Two-pass transcoding does not support writing to a stream');
+      }
+
+      // two-pass allows for precise control of bitrate at the cost of running twice
+      // recommended for vp9 for better quality and compression
+      return await new Promise((resolve, reject) => {
+        // first pass output is not saved as only the .log file is needed
+        this.configureFfmpegCall(actualInput, '/dev/null', options)
+          .addOptions('-pass', '1')
+          .addOptions('-passlogfile', output)
+          .addOptions('-f null')
+          .on('error', reject)
+          .on('end', () => {
+            // second pass
+            this.configureFfmpegCall(actualInput, output, options)
+              .addOptions('-pass', '2')
+              .addOptions('-passlogfile', output)
+              .on('error', reject)
+              .on('end', () => handlePromiseError(fs.unlink(`${output}-0.log`), this.logger))
+              .on('end', () => handlePromiseError(fs.rm(`${output}-0.log.mbtree`, { force: true }), this.logger))
+              .on('end', () => resolve())
+              .run();
+          })
+          .run();
+      });
+    } finally {
+      if (isTempDecrypted && tempDecPath && existsSync(tempDecPath)) {
+        try {
+          unlinkSync(tempDecPath);
+        } catch {}
+      }
+    }
   }
 
   async getImageMetadata(input: string | Buffer): Promise<ImageDimensions & { isTransparent: boolean }> {

@@ -19,6 +19,13 @@ import { createGunzip, createGzip } from 'node:zlib';
 import picomatch from 'picomatch';
 import { CrawlOptionsDto, WalkOptionsDto } from 'src/dtos/library.dto.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import {
+  createDecryptStream,
+  decryptBuffer,
+  getPlaintextLength,
+  isImmcFileSync,
+  resolveKEKForHeader,
+} from 'src/utils/immich-crypto.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
 
 export interface WatchEvents {
@@ -109,6 +116,11 @@ export class StorageRepository {
     const archive = new ZipArchive({ store: true });
 
     const addFile = (input: string, filename: string) => {
+      if (isImmcFileSync(input)) {
+        const decStream = createDecryptStream((header) => resolveKEKForHeader(header, input));
+        archive.append(createReadStream(input).pipe(decStream), { name: filename, mode: 0o644 });
+        return;
+      }
       archive.file(input, { name: filename, mode: 0o644 });
     };
 
@@ -126,12 +138,24 @@ export class StorageRepository {
   }
 
   createPlainReadStream(filepath: string): Readable {
+    if (isImmcFileSync(filepath)) {
+      const decStream = createDecryptStream((header) => resolveKEKForHeader(header, filepath));
+      return createReadStream(filepath).pipe(decStream);
+    }
     return createReadStream(filepath);
   }
 
   async createReadStream(filepath: string, mimeType?: string | null): Promise<ImmichReadStream> {
     const { size } = await fs.stat(filepath);
     await fs.access(filepath, constants.R_OK);
+    if (isImmcFileSync(filepath)) {
+      const decStream = createDecryptStream((header) => resolveKEKForHeader(header, filepath));
+      return {
+        stream: createReadStream(filepath).pipe(decStream),
+        length: getPlaintextLength(size),
+        type: mimeType || undefined,
+      };
+    }
     return {
       stream: createReadStream(filepath),
       length: size,
@@ -152,7 +176,14 @@ export class StorageRepository {
     }
 
     // read everything
-    return fs.readFile(filepath);
+    const buf = await fs.readFile(filepath);
+    if (buf.length >= 128 && buf.subarray(0, 4).toString('ascii') === 'IMMC') {
+      const kek = await resolveKEKForHeader({ salt: buf.subarray(6, 22) }, filepath);
+      if (kek) {
+        return decryptBuffer(buf, kek);
+      }
+    }
+    return buf;
   }
 
   async readJsonFile<T>(filepath: string): Promise<T> {
