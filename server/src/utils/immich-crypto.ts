@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
-import { closeSync, createReadStream, createWriteStream, existsSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, createReadStream, createWriteStream, existsSync, openSync, readFileSync, readSync, unlinkSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { Readable, Transform, TransformCallback } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import postgres from 'postgres';
 
 export const HEADER_SIZE = 128;
@@ -753,4 +755,40 @@ export async function getImmcPlainSize(filepath: string): Promise<number | null>
   if (!(await isImmcFile(filepath))) return null;
   const stat = await fsPromises.stat(filepath);
   return getPlaintextLength(stat.size);
+}
+
+export async function resolveImmcBuffer(input: string | Buffer): Promise<string | Buffer> {
+  if (typeof input !== 'string' || !isImmcFileSync(input)) {
+    return input;
+  }
+  const encBuf = await fsPromises.readFile(input);
+  const hdr = parseHeader(encBuf.subarray(0, HEADER_SIZE));
+  if (!hdr) return input;
+  const kek = await resolveKEKForHeader(hdr, input);
+  if (!kek) {
+    throw new Error(`KEK not available to decrypt ${input}`);
+  }
+  return decryptBuffer(encBuf, kek);
+}
+
+export async function withDecryptedTempFile<T>(
+  input: string,
+  fn: (plainPath: string) => Promise<T>,
+): Promise<T> {
+  if (!isImmcFileSync(input)) {
+    return fn(input);
+  }
+  const ext = path.extname(input) || '.bin';
+  const tempPath = path.join(os.tmpdir(), `immc_${crypto.randomUUID()}${ext}`);
+  const decStream = createDecryptStream((header) => resolveKEKForHeader(header, input));
+  await pipeline(createReadStream(input), decStream, createWriteStream(tempPath));
+  try {
+    return await fn(tempPath);
+  } finally {
+    if (existsSync(tempPath)) {
+      try {
+        unlinkSync(tempPath);
+      } catch {}
+    }
+  }
 }

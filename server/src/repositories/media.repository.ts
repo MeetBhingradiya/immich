@@ -39,7 +39,13 @@ import type {
   VideoInfo,
   VideoPacketInfo,
 } from 'src/types.js';
-import { createDecryptStream, isImmcFileSync, resolveKEKForHeader } from 'src/utils/immich-crypto.js';
+import {
+  createDecryptStream,
+  isImmcFileSync,
+  resolveImmcBuffer,
+  resolveKEKForHeader,
+  withDecryptedTempFile,
+} from 'src/utils/immich-crypto.js';
 import { handlePromiseError } from 'src/utils/misc.js';
 import { createAffineMatrix } from 'src/utils/transform.js';
 
@@ -81,21 +87,23 @@ export class MediaRepository {
   @returns ExtractResult if succeeded, or null if failed
   */
   async extract(input: string): Promise<ExtractResult | null> {
-    for (const { tag, format } of [
-      { tag: 'JpgFromRaw2', format: RawExtractedFormat.Jpeg },
-      { tag: 'JpgFromRaw', format: RawExtractedFormat.Jpeg },
-      { tag: 'PreviewJXL', format: RawExtractedFormat.Jxl },
-      { tag: 'PreviewImage', format: RawExtractedFormat.Jpeg },
-    ]) {
-      try {
-        const buffer = await exiftool.extractBinaryTagToBuffer(tag, input);
-        this.logger.debug(`Successfully extracted ${tag} buffer from image`);
-        return { buffer, format };
-      } catch (error: any) {
-        this.logger.debug(`Could not extract ${tag} buffer from image: ${error}`);
+    return withDecryptedTempFile(input, async (plainPath) => {
+      for (const { tag, format } of [
+        { tag: 'JpgFromRaw2', format: RawExtractedFormat.Jpeg },
+        { tag: 'JpgFromRaw', format: RawExtractedFormat.Jpeg },
+        { tag: 'PreviewJXL', format: RawExtractedFormat.Jxl },
+        { tag: 'PreviewImage', format: RawExtractedFormat.Jpeg },
+      ]) {
+        try {
+          const buffer = await exiftool.extractBinaryTagToBuffer(tag, plainPath);
+          this.logger.debug(`Successfully extracted ${tag} buffer from image`);
+          return { buffer, format };
+        } catch (error: any) {
+          this.logger.debug(`Could not extract ${tag} buffer from image: ${error}`);
+        }
       }
-    }
-    return null;
+      return null;
+    });
   }
 
   async writeExif(tags: Partial<Exif>, output: string): Promise<boolean> {
@@ -154,7 +162,8 @@ export class MediaRepository {
   }
 
   async decodeImage(input: string | Buffer, options: DecodeToBufferOptions): Promise<Bitmap> {
-    const decoded = await this.getImageDecodingPipeline(input, options).raw().toBuffer({ resolveWithObject: true });
+    const resolved = await resolveImmcBuffer(input);
+    const decoded = await this.getImageDecodingPipeline(resolved, options).raw().toBuffer({ resolveWithObject: true });
     return await this.transform(decoded, options);
   }
 
@@ -257,7 +266,9 @@ export class MediaRepository {
   }
 
   async probe(input: string, options?: ProbeOptions): Promise<VideoInfo> {
-    const results = await probe(input, options?.countFrames ? ['-count_packets'] : []); // gets frame count quickly: https://stackoverflow.com/a/28376817
+    const results = await withDecryptedTempFile(input, (plainPath) =>
+      probe(plainPath, options?.countFrames ? ['-count_packets'] : []),
+    ); // gets frame count quickly: https://stackoverflow.com/a/28376817
     return {
       format: {
         formatName: results.format.format_name,
@@ -311,88 +322,90 @@ export class MediaRepository {
   Needed for accurate segments, especially when remuxing, seeking and/or VFR is involved.
   Scanning packets for keyframes in JS is much faster than -skip_frame nokey since it avoids decoding the video.
   */
-  probePackets(input: string, streamIndex: number): Promise<VideoPacketInfo | null> {
-    const ffprobe = spawn(
-      'ffprobe',
-      [
-        '-v',
-        'error',
-        '-select_streams',
-        String(streamIndex),
-        '-show_entries',
-        'packet=pts,duration,flags',
-        '-of',
-        'csv=p=0',
-        input,
-      ],
-      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
-    );
+  async probePackets(input: string, streamIndex: number): Promise<VideoPacketInfo | null> {
+    return withDecryptedTempFile(input, (plainPath) => {
+      const ffprobe = spawn(
+        'ffprobe',
+        [
+          '-v',
+          'error',
+          '-select_streams',
+          String(streamIndex),
+          '-show_entries',
+          'packet=pts,duration,flags',
+          '-of',
+          'csv=p=0',
+          plainPath,
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
+      );
 
-    let totalDuration = 0;
-    const keyframePts: number[] = [];
-    const keyframeAccDuration: number[] = [];
-    const keyframeOwnDuration: number[] = [];
-    const postDiscard: { pts: number; duration: number }[] = [];
-    const parseLine = (line: string) => {
-      if (!line) {
-        return;
-      }
-      const [ptsStr, durationStr, flags] = line.split(',', 3);
-      const pts = Number.parseInt(ptsStr);
-      const duration = Number.parseInt(durationStr);
-      if (Number.isNaN(pts) || Number.isNaN(duration) || !flags) {
-        return;
-      }
-      // Discarded packets don't contribute to packet count, but still contribute to video duration
-      totalDuration += duration;
-      if (flags[1] !== 'D') {
-        postDiscard.push({ pts, duration });
-      }
-
-      if (flags[0] !== 'K') {
-        return;
-      }
-
-      keyframePts.push(pts);
-      keyframeAccDuration.push(totalDuration);
-      // VFR content can have variable duration keyframes,
-      // so we need to track their duration separately for accurate segment boundaries.
-      // Non-keyframes are accounted for in totalDuration.
-      keyframeOwnDuration.push(duration);
-    };
-
-    let stderr = '';
-    let remainder = '';
-    ffprobe.stderr.setEncoding('utf8');
-    ffprobe.stderr.on('data', (chunk: string) => (stderr += chunk));
-    ffprobe.stdout.setEncoding('utf8');
-    ffprobe.stdout.on('data', (chunk: string) => {
-      const lines = chunk.split('\n');
-      lines[0] = remainder + lines[0];
-      remainder = lines.pop() as string;
-      for (const line of lines) {
-        parseLine(line);
-      }
-    });
-
-    return new Promise<VideoPacketInfo | null>((resolve, reject) => {
-      ffprobe.on('error', reject);
-      ffprobe.on('close', (code) => {
-        if (code !== 0) {
-          return reject(new Error(`ffprobe exited with code ${code}: ${stderr.trim()}`));
+      let totalDuration = 0;
+      const keyframePts: number[] = [];
+      const keyframeAccDuration: number[] = [];
+      const keyframeOwnDuration: number[] = [];
+      const postDiscard: { pts: number; duration: number }[] = [];
+      const parseLine = (line: string) => {
+        if (!line) {
+          return;
         }
-        parseLine(remainder);
-        if (postDiscard.length === 0) {
-          return resolve(null);
+        const [ptsStr, durationStr, flags] = line.split(',', 3);
+        const pts = Number.parseInt(ptsStr);
+        const duration = Number.parseInt(durationStr);
+        if (Number.isNaN(pts) || Number.isNaN(duration) || !flags) {
+          return;
+        }
+        // Discarded packets don't contribute to packet count, but still contribute to video duration
+        totalDuration += duration;
+        if (flags[1] !== 'D') {
+          postDiscard.push({ pts, duration });
         }
 
-        resolve({
-          totalDuration,
-          packetCount: postDiscard.length,
-          outputFrames: this.cfrOutputFrames(postDiscard, postDiscard.length / totalDuration),
-          keyframePts,
-          keyframeAccDuration,
-          keyframeOwnDuration,
+        if (flags[0] !== 'K') {
+          return;
+        }
+
+        keyframePts.push(pts);
+        keyframeAccDuration.push(totalDuration);
+        // VFR content can have variable duration keyframes,
+        // so we need to track their duration separately for accurate segment boundaries.
+        // Non-keyframes are accounted for in totalDuration.
+        keyframeOwnDuration.push(duration);
+      };
+
+      let stderr = '';
+      let remainder = '';
+      ffprobe.stderr.setEncoding('utf8');
+      ffprobe.stderr.on('data', (chunk: string) => (stderr += chunk));
+      ffprobe.stdout.setEncoding('utf8');
+      ffprobe.stdout.on('data', (chunk: string) => {
+        const lines = chunk.split('\n');
+        lines[0] = remainder + lines[0];
+        remainder = lines.pop() as string;
+        for (const line of lines) {
+          parseLine(line);
+        }
+      });
+
+      return new Promise<VideoPacketInfo | null>((resolve, reject) => {
+        ffprobe.on('error', reject);
+        ffprobe.on('close', (code) => {
+          if (code !== 0) {
+            return reject(new Error(`ffprobe exited with code ${code}: ${stderr.trim()}`));
+          }
+          parseLine(remainder);
+          if (postDiscard.length === 0) {
+            return resolve(null);
+          }
+
+          resolve({
+            totalDuration,
+            packetCount: postDiscard.length,
+            outputFrames: this.cfrOutputFrames(postDiscard, postDiscard.length / totalDuration),
+            keyframePts,
+            keyframeAccDuration,
+            keyframeOwnDuration,
+          });
         });
       });
     });
@@ -457,7 +470,8 @@ export class MediaRepository {
   }
 
   async getImageMetadata(input: string | Buffer): Promise<ImageDimensions & { isTransparent: boolean }> {
-    const { width = 0, height = 0, hasAlpha = false } = await sharp(input, { unlimited: true }).metadata();
+    const resolved = await resolveImmcBuffer(input);
+    const { width = 0, height = 0, hasAlpha = false } = await sharp(resolved, { unlimited: true }).metadata();
     return { width, height, isTransparent: hasAlpha };
   }
 

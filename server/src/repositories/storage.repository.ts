@@ -20,6 +20,7 @@ import picomatch from 'picomatch';
 import { CrawlOptionsDto, WalkOptionsDto } from 'src/dtos/library.dto.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import {
+  DecryptedRangeStream,
   createDecryptStream,
   decryptBuffer,
   getPlaintextLength,
@@ -167,6 +168,26 @@ export class StorageRepository {
   async readFile(filepath: string, options?: ReadOptionsWithBuffer<Buffer>): Promise<Buffer> {
     // read a slice
     if (options) {
+      if (isImmcFileSync(filepath) && options.buffer) {
+        const targetBuf = options.buffer;
+        const offset = Number(options.offset ?? 0);
+        const start = Number(options.position ?? 0);
+        const len = Number(options.length ?? targetBuf.length);
+        const end = start + len - 1;
+        const stream = new DecryptedRangeStream({
+          filepath,
+          start,
+          end,
+          kekOrResolveFn: (header) => resolveKEKForHeader(header, filepath),
+        });
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) {
+          chunks.push(chunk as Buffer);
+        }
+        const out = Buffer.concat(chunks);
+        out.copy(targetBuf, offset, 0, Math.min(out.length, targetBuf.length - offset));
+        return targetBuf;
+      }
       const file = await fs.open(filepath);
       try {
         const { buffer } = await file.read(options);
