@@ -325,7 +325,7 @@ export class MediaRepository {
         'csv=p=0',
         input,
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true },
     );
 
     let totalDuration = 0;

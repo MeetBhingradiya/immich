@@ -52,7 +52,10 @@ if %errorlevel% equ 0 (
     exit /b 0
 )
 echo [*] Starting Immich Native Supervisor silently...
-powershell -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath '%BUN_EXE%' -ArgumentList 'run','%APP_DIR%\windows\supervisor.js' -WorkingDirectory '%APP_DIR%' -WindowStyle Hidden"
+> "%TEMP%\immich_bg.vbs" echo CreateObject("WScript.Shell").Run """%BUN_EXE%"" run ""%APP_DIR%\windows\supervisor.js""", 0, False
+wscript.exe "%TEMP%\immich_bg.vbs"
+timeout /t 1 /nobreak >nul
+del /f /q "%TEMP%\immich_bg.vbs" >nul 2>&1
 exit /b 0
 
 :START_SILENT_PAUSE

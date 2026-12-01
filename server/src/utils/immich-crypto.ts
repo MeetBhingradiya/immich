@@ -602,30 +602,49 @@ export async function syncEscrowToSSO(
   }
 }
 
-export async function resolveKEKForHeader(header: Pick<ImmcHeader, 'salt'>, filepath: string): Promise<Buffer | null> {
+export async function resolveKEKForHeader(
+  header: { salt: Buffer; wrapIv?: Buffer; encDek?: Buffer; wrapTag?: Buffer },
+  filepath: string,
+): Promise<Buffer | null> {
   const saltHex = header.salt.toString('hex');
   const cached = getCachedKEK(saltHex);
   if (cached) return cached;
 
-  if (filepath.toLowerCase().includes('admin') || saltHex === '75d53869cfbea8440ba5d9402dc843ff') {
-    const escrow = await fetchEscrowFromSSO('meetbhingradiya85@gmail.com');
-    if (escrow?.mnemonic && escrow?.salt) {
-      const kek = deriveKEK(escrow.mnemonic, Buffer.from(escrow.salt, 'hex'));
+  const canUnwrap = (kek: Buffer): boolean => {
+    if (!header.wrapIv || !header.encDek || !header.wrapTag) return true;
+    try {
+      unwrapDEK(kek, header.wrapIv, header.encDek, header.wrapTag);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const tryEmail = async (email: string, aliasKey?: string): Promise<Buffer | null> => {
+    let kek = aliasKey ? getCachedKEK(aliasKey) : null;
+    if (!kek) {
+      const escrow = await fetchEscrowFromSSO(email);
+      if (escrow?.mnemonic && escrow?.salt) {
+        kek = deriveKEK(escrow.mnemonic, Buffer.from(escrow.salt, 'hex'));
+        if (aliasKey) setCachedKEK(aliasKey, kek);
+      }
+    }
+    if (kek && canUnwrap(kek)) {
       setCachedKEK(saltHex, kek);
-      setCachedKEK('admin', kek);
       return kek;
     }
+    return null;
+  };
+
+  const lowerPath = filepath.toLowerCase();
+  if (lowerPath.includes('test') || saltHex === '4a2cabeb73507a99ef3b2e42321a4574') {
+    const testKek = await tryEmail('test-vault@meet.internal', 'test');
+    if (testKek) return testKek;
   }
 
-  if (filepath.toLowerCase().includes('test') || saltHex === '4a2cabeb73507a99ef3b2e42321a4574') {
-    const escrow = await fetchEscrowFromSSO('test-vault@meet.internal');
-    if (escrow?.mnemonic && escrow?.salt) {
-      const kek = deriveKEK(escrow.mnemonic, Buffer.from(escrow.salt, 'hex'));
-      setCachedKEK(saltHex, kek);
-      setCachedKEK('test', kek);
-      return kek;
-    }
-  }
+  // Primary admin vault KEK (handles library/admin/* plus encoded-video/<uuid>/* with random header salts)
+  const adminKek = await tryEmail('meetbhingradiya85@gmail.com', 'admin');
+  if (adminKek) return adminKek;
 
   return null;
 }

@@ -99,6 +99,7 @@ class Workers {
     if (name === ImmichWorker.Api) {
       const worker = fork(workerFile, [], {
         execArgv: process.execArgv.map((arg) => (arg.startsWith('--inspect') ? '--inspect=0.0.0.0:9231' : arg)),
+        windowsHide: true,
       });
 
       kill = (signal) => void worker.kill(signal);
