@@ -24,6 +24,7 @@ import {
   decryptBuffer,
   getPlaintextLength,
   isImmcFileSync,
+  parseHeader,
   resolveKEKForHeader,
 } from 'src/utils/immich-crypto.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
@@ -178,7 +179,8 @@ export class StorageRepository {
     // read everything
     const buf = await fs.readFile(filepath);
     if (buf.length >= 128 && buf.subarray(0, 4).toString('ascii') === 'IMMC') {
-      const kek = await resolveKEKForHeader({ salt: buf.subarray(6, 22) }, filepath);
+      const hdr = parseHeader(buf.subarray(0, 128)) ?? { salt: buf.subarray(6, 22) };
+      const kek = await resolveKEKForHeader(hdr, filepath);
       if (kek) {
         return decryptBuffer(buf, kek);
       }

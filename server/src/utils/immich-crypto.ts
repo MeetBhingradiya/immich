@@ -1,7 +1,9 @@
 import crypto from 'node:crypto';
-import { closeSync, createReadStream, createWriteStream, existsSync, openSync, readSync } from 'node:fs';
+import { closeSync, createReadStream, createWriteStream, existsSync, openSync, readFileSync, readSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
+import path from 'node:path';
 import { Readable, Transform, TransformCallback } from 'node:stream';
+import postgres from 'postgres';
 
 export const HEADER_SIZE = 128;
 export const MAGIC = Buffer.from('IMMC', 'ascii');
@@ -23,13 +25,81 @@ export interface ImmcHeader {
 export type KekResolver = Buffer | ((header: ImmcHeader) => Buffer | null | Promise<Buffer | null>);
 
 const kekCache = new Map<string, { kek: Buffer; expiresAt: number }>();
+const userKekMap = new Map<string, Buffer>();
+const negativeEscrowCache = new Map<string, number>();
+
+interface ImmichUserRecord {
+  id: string;
+  email: string;
+  storageLabel: string | null;
+  isAdmin: boolean;
+}
+
+let cachedUsers: { rows: ImmichUserRecord[]; expiresAt: number } | null = null;
+let inflightUsersPromise: Promise<ImmichUserRecord[]> | null = null;
+let parsedDotEnv: Record<string, string> | null = null;
+
+function readEnvWithFallback(key: string): string {
+  if (process.env[key]) return process.env[key] as string;
+  if (!parsedDotEnv) {
+    parsedDotEnv = {};
+    for (const candidate of [
+      path.join(process.cwd(), '.env'),
+      path.resolve(import.meta.dirname ?? process.cwd(), '..', '..', '.env'),
+    ]) {
+      if (existsSync(candidate)) {
+        for (const raw of readFileSync(candidate, 'utf8').split(/\r?\n/)) {
+          const line = raw.trim();
+          if (!line || line.startsWith('#')) continue;
+          const eq = line.indexOf('=');
+          if (eq !== -1) parsedDotEnv[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+        }
+        break;
+      }
+    }
+  }
+  return parsedDotEnv[key] || '';
+}
 
 function getSsoConfig() {
   return {
-    clientId: process.env.SSO_CLIENT_ID || '',
-    clientSecret: process.env.SSO_CLIENT_SECRET || '',
-    vaultUrl: process.env.SSO_VAULT_URL || 'https://www.meetbhingradiya.in/api/sso/vault',
+    clientId: readEnvWithFallback('SSO_CLIENT_ID'),
+    clientSecret: readEnvWithFallback('SSO_CLIENT_SECRET'),
+    vaultUrl: readEnvWithFallback('SSO_VAULT_URL') || 'https://www.meetbhingradiya.in/api/sso/vault',
   };
+}
+
+async function getActiveUsers(): Promise<ImmichUserRecord[]> {
+  if (cachedUsers && Date.now() < cachedUsers.expiresAt) {
+    return cachedUsers.rows;
+  }
+  if (inflightUsersPromise) return inflightUsersPromise;
+
+  inflightUsersPromise = (async () => {
+    const host = readEnvWithFallback('DB_HOSTNAME') || '127.0.0.1';
+    const port = Number(readEnvWithFallback('DB_PORT') || '5432');
+    const username = readEnvWithFallback('DB_USERNAME') || 'postgres';
+    const password = readEnvWithFallback('DB_PASSWORD') || '';
+    const database = readEnvWithFallback('DB_DATABASE_NAME') || 'immich';
+    const sql = postgres({ host, port, username, password, database, max: 1, connect_timeout: 5 });
+    try {
+      const rows = await sql<ImmichUserRecord[]>`
+        SELECT id, email, "storageLabel", "isAdmin"
+        FROM "user"
+        WHERE "deletedAt" IS NULL
+      `;
+      cachedUsers = { rows, expiresAt: Date.now() + 5 * 60 * 1000 };
+      return rows;
+    } catch (err) {
+      console.warn('[ImmichCrypto] User roster query failed:', (err as Error).message);
+      return cachedUsers?.rows ?? [];
+    } finally {
+      await sql.end({ timeout: 2 }).catch(() => {});
+      inflightUsersPromise = null;
+    }
+  })();
+
+  return inflightUsersPromise;
 }
 
 export function setCachedKEK(identifier: string, kek: Buffer, ttlMs = 24 * 60 * 60 * 1000): void {
@@ -552,8 +622,15 @@ export async function decryptFileToTemp(inputPath: string, tempOutPath: string):
 
 export async function fetchEscrowFromSSO(userEmail: string): Promise<{ mnemonic?: string; salt?: string } | null> {
   if (!userEmail) return null;
+  const emailKey = userEmail.toLowerCase();
+  const negUntil = negativeEscrowCache.get(emailKey);
+  if (negUntil && Date.now() < negUntil) return null;
+
   const { clientId, clientSecret, vaultUrl } = getSsoConfig();
-  if (!clientId || !clientSecret) return null;
+  if (!clientId || !clientSecret) {
+    console.error('[ImmichCrypto] Missing SSO_CLIENT_ID or SSO_CLIENT_SECRET in environment');
+    return null;
+  }
   try {
     const url = `${vaultUrl}?app=immich&email=${encodeURIComponent(userEmail)}`;
     const res = await fetch(url, {
@@ -562,7 +639,15 @@ export async function fetchEscrowFromSSO(userEmail: string): Promise<{ mnemonic?
         'x-sso-client-secret': clientSecret,
       },
     });
-    if (!res.ok) return null;
+    if (res.status === 404) {
+      negativeEscrowCache.set(emailKey, Date.now() + 10 * 60 * 1000);
+      return null;
+    }
+    if (!res.ok) {
+      console.warn(`[ImmichCrypto] SSO vault HTTP ${res.status} for ${userEmail}`);
+      return null;
+    }
+    negativeEscrowCache.delete(emailKey);
     return (await res.json()) as { mnemonic?: string; salt?: string };
   } catch (err) {
     console.warn('[ImmichCrypto] Failed to fetch SSO escrow for', userEmail, (err as Error).message);
@@ -607,8 +692,6 @@ export async function resolveKEKForHeader(
   filepath: string,
 ): Promise<Buffer | null> {
   const saltHex = header.salt.toString('hex');
-  const cached = getCachedKEK(saltHex);
-  if (cached) return cached;
 
   const canUnwrap = (kek: Buffer): boolean => {
     if (!header.wrapIv || !header.encDek || !header.wrapTag) return true;
@@ -620,32 +703,49 @@ export async function resolveKEKForHeader(
     }
   };
 
-  const tryEmail = async (email: string, aliasKey?: string): Promise<Buffer | null> => {
-    let kek = aliasKey ? getCachedKEK(aliasKey) : null;
+  // 1. Direct salt cache hit
+  const cachedBySalt = getCachedKEK(saltHex);
+  if (cachedBySalt && canUnwrap(cachedBySalt)) return cachedBySalt;
+
+  // 2. Check all user KEKs already loaded in memory (handles random header salts with zero DB/network calls)
+  for (const kek of userKekMap.values()) {
+    if (canUnwrap(kek)) {
+      setCachedKEK(saltHex, kek);
+      return kek;
+    }
+  }
+
+  // 3. Load Immich accounts dynamically from DB & prioritize path-matching user -> admins -> remaining users
+  const users = await getActiveUsers();
+  const normalizedPath = filepath.replace(/\\/g, '/').toLowerCase();
+  const pathSegments = new Set(normalizedPath.split('/').filter(Boolean));
+
+  const ranked = [...users].sort((a, b) => {
+    const aMatch = pathSegments.has(a.id.toLowerCase()) || (a.storageLabel ? pathSegments.has(a.storageLabel.toLowerCase()) : false);
+    const bMatch = pathSegments.has(b.id.toLowerCase()) || (b.storageLabel ? pathSegments.has(b.storageLabel.toLowerCase()) : false);
+    if (aMatch !== bMatch) return aMatch ? -1 : 1;
+    if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+    return 0;
+  });
+
+  for (const user of ranked) {
+    const emailKey = user.email.toLowerCase();
+    let kek = userKekMap.get(emailKey) ?? null;
     if (!kek) {
-      const escrow = await fetchEscrowFromSSO(email);
+      const escrow = await fetchEscrowFromSSO(user.email);
       if (escrow?.mnemonic && escrow?.salt) {
         kek = deriveKEK(escrow.mnemonic, Buffer.from(escrow.salt, 'hex'));
-        if (aliasKey) setCachedKEK(aliasKey, kek);
+        userKekMap.set(emailKey, kek);
+        setCachedKEK(`user:${emailKey}`, kek);
       }
     }
     if (kek && canUnwrap(kek)) {
       setCachedKEK(saltHex, kek);
       return kek;
     }
-    return null;
-  };
-
-  const lowerPath = filepath.toLowerCase();
-  if (lowerPath.includes('test') || saltHex === '4a2cabeb73507a99ef3b2e42321a4574') {
-    const testKek = await tryEmail('test-vault@meet.internal', 'test');
-    if (testKek) return testKek;
   }
 
-  // Primary admin vault KEK (handles library/admin/* plus encoded-video/<uuid>/* with random header salts)
-  const adminKek = await tryEmail('meetbhingradiya85@gmail.com', 'admin');
-  if (adminKek) return adminKek;
-
+  console.error(`[ImmichCrypto] Unable to unlock IMMC file "${filepath}" (salt=${saltHex}, usersChecked=${ranked.length})`);
   return null;
 }
 

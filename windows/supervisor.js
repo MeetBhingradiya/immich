@@ -234,6 +234,7 @@ function startImmichServer() {
     windowsHide: true,
     env: {
       ...process.env,
+      ...serverEnv,
       IMMICH_MACHINE_LEARNING_URL: 'http://127.0.0.1:3003',
       NO_PROXY: '*',
       no_proxy: '*',
