@@ -682,6 +682,9 @@ export async function syncEscrowToSSO(
         keyFingerprint,
       }),
     });
+    if (res.ok) {
+      negativeEscrowCache.delete(userEmail.toLowerCase());
+    }
     return res.ok;
   } catch (err) {
     console.warn('[ImmichCrypto] Failed to sync escrow to SSO for', userEmail, (err as Error).message);
