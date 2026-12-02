@@ -181,6 +181,11 @@ try {
   }
 } catch {}
 
+function killTree(pid) {
+  if (!pid) return;
+  run(`taskkill /F /T /PID ${pid}`);
+}
+
 function startMlService() {
   if (!fs.existsSync(PYTHON_EXE)) {
     log('[ML WARN] Python not found at ' + PYTHON_EXE);
@@ -191,35 +196,40 @@ function startMlService() {
   const mlErr = fs.openSync(ML_ERR, 'a');
   const certPath = path.join(ML_VENV, 'Lib', 'site-packages', 'certifi', 'cacert.pem');
 
-  mlProc = spawn(
-    PYTHON_EXE,
-    ['-m', 'uvicorn', 'immich_ml.main:app', '--host', '127.0.0.1', '--port', '3003', '--workers', '1'],
-    {
-      cwd: ML_DIR,
-      detached: true,
-      stdio: ['ignore', mlOut, mlErr],
-      windowsHide: true,
-      env: {
-        ...process.env,
-        PYTHONPATH: `${ML_DIR};${path.join(ML_VENV, 'Lib', 'site-packages')}`,
-        IMMICH_PORT: '3003',
-        IMMICH_HOST: '127.0.0.1',
-        MACHINE_LEARNING_CACHE_FOLDER: MODEL_CACHE,
-        MACHINE_LEARNING_MODEL_TTL: '180',
-        NO_PROXY: '*',
-        no_proxy: '*',
-        HTTP_PROXY: '',
-        HTTPS_PROXY: '',
-        http_proxy: '',
-        https_proxy: '',
-        SSL_CERT_FILE: certPath,
-        REQUESTS_CA_BUNDLE: certPath,
-        PATH: `${path.join(STACK_DIR, 'python312')};${path.join(ML_VENV, 'Scripts')};${FFMPEG_BIN};${process.env.PATH}`,
+  try {
+    mlProc = spawn(
+      PYTHON_EXE,
+      ['-m', 'uvicorn', 'immich_ml.main:app', '--host', '127.0.0.1', '--port', '3003', '--workers', '1'],
+      {
+        cwd: ML_DIR,
+        detached: true,
+        stdio: ['ignore', mlOut, mlErr],
+        windowsHide: true,
+        env: {
+          ...process.env,
+          PYTHONPATH: `${ML_DIR};${path.join(ML_VENV, 'Lib', 'site-packages')}`,
+          IMMICH_PORT: '3003',
+          IMMICH_HOST: '127.0.0.1',
+          MACHINE_LEARNING_CACHE_FOLDER: MODEL_CACHE,
+          MACHINE_LEARNING_MODEL_TTL: '180',
+          NO_PROXY: '*',
+          no_proxy: '*',
+          HTTP_PROXY: '',
+          HTTPS_PROXY: '',
+          http_proxy: '',
+          https_proxy: '',
+          SSL_CERT_FILE: certPath,
+          REQUESTS_CA_BUNDLE: certPath,
+          PATH: `${path.join(STACK_DIR, 'python312')};${path.join(ML_VENV, 'Scripts')};${FFMPEG_BIN};${process.env.PATH}`,
+        },
       },
-    },
-  );
-  mlProc.unref();
-  log(`[ML] PID ${mlProc.pid}`);
+    );
+    mlProc.unref();
+    log(`[ML] PID ${mlProc.pid}`);
+  } finally {
+    try { fs.closeSync(mlOut); } catch {}
+    try { fs.closeSync(mlErr); } catch {}
+  }
 }
 
 function startImmichServer() {
@@ -227,26 +237,41 @@ function startImmichServer() {
   const outStream = fs.openSync(LOG_FILE, 'a');
   const errStream = fs.openSync(ERR_FILE, 'a');
 
-  immichProc = spawn(BUN_EXE, ['--env-file=.env', 'dist/main.js'], {
-    cwd: SERVER_DIR,
-    detached: true,
-    stdio: ['ignore', outStream, errStream],
-    windowsHide: true,
-    env: {
-      ...process.env,
-      ...serverEnv,
-      IMMICH_MACHINE_LEARNING_URL: 'http://127.0.0.1:3003',
-      NO_PROXY: '*',
-      no_proxy: '*',
-      HTTP_PROXY: '',
-      HTTPS_PROXY: '',
-      http_proxy: '',
-      https_proxy: '',
-      PATH: `${FFMPEG_BIN};${path.dirname(BUN_EXE)};${process.env.PATH}`,
-    },
-  });
-  immichProc.unref();
-  log(`[IMMICH] PID ${immichProc.pid}`);
+  try {
+    immichProc = spawn(BUN_EXE, ['--env-file=.env', 'dist/main.js'], {
+      cwd: SERVER_DIR,
+      detached: true,
+      stdio: ['ignore', outStream, errStream],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        ...serverEnv,
+        IMMICH_MACHINE_LEARNING_URL: 'http://127.0.0.1:3003',
+        NO_PROXY: '*',
+        no_proxy: '*',
+        HTTP_PROXY: '',
+        HTTPS_PROXY: '',
+        http_proxy: '',
+        https_proxy: '',
+        PATH: `${FFMPEG_BIN};${path.dirname(BUN_EXE)};${process.env.PATH}`,
+      },
+    });
+    immichProc.unref();
+    log(`[IMMICH] PID ${immichProc.pid}`);
+  } finally {
+    try { fs.closeSync(outStream); } catch {}
+    try { fs.closeSync(errStream); } catch {}
+  }
+}
+
+function isPidAlive(pid) {
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 startMlService();
@@ -254,11 +279,12 @@ startImmichServer();
 
 let immichHealthy = false;
 let mlHealthy = false;
-for (let i = 1; i <= 90; i++) {
+// Allow up to 5 minutes for cold-boot PostgreSQL + TypeORM migrations before entering steady-state supervision.
+for (let i = 1; i <= 300; i++) {
   waitMs(1000);
   if (!mlHealthy) {
     try {
-      const r = await fetch('http://127.0.0.1:3003/ping');
+      const r = await fetch('http://127.0.0.1:3003/ping', { signal: AbortSignal.timeout(3000) });
       if (r.status === 200) {
         log('[HEALTH] ML Port 3003 OK');
         mlHealthy = true;
@@ -267,44 +293,73 @@ for (let i = 1; i <= 90; i++) {
   }
   if (!immichHealthy) {
     try {
-      const r = await fetch(`http://127.0.0.1:${IMMICH_PORT}/api/server/ping`);
+      const r = await fetch(`http://127.0.0.1:${IMMICH_PORT}/api/server/ping`, { signal: AbortSignal.timeout(3000) });
       if (r.status === 200) {
         log('[HEALTH] Immich Port 2283 OK');
         immichHealthy = true;
       }
     } catch {}
   }
+  if (!isPidAlive(immichProc?.pid)) {
+    log('[SUPERVISOR] Immich server exited during startup, relaunching...');
+    startImmichServer();
+  }
   if (immichHealthy && mlHealthy) break;
 }
 
 if (!immichHealthy) {
-  log('[HEALTH ERROR] Timed out waiting for Immich server.');
-  process.exit(1);
+  log('[HEALTH WARN] Immich server still initializing after 300s; continuing supervision loop instead of exiting.');
+} else {
+  log(`=== IMMICH ONLINE (ML: ${mlHealthy}) ===`);
 }
 
-log(`=== IMMICH ONLINE (ML: ${mlHealthy}) ===`);
+let mlFailCount = 0;
+let immichFailCount = 0;
+
 setInterval(async () => {
+  let mlOk = false;
   try {
-    const mlRes = await fetch('http://127.0.0.1:3003/ping');
-    if (mlRes.status !== 200) log('[WARN] ML status ' + mlRes.status);
-  } catch {
-    log('[SUPERVISOR] Restarting ML service...');
-    startMlService();
+    const mlRes = await fetch('http://127.0.0.1:3003/ping', { signal: AbortSignal.timeout(4000) });
+    if (mlRes.status === 200) {
+      mlOk = true;
+      mlFailCount = 0;
+    } else {
+      log('[WARN] ML status ' + mlRes.status);
+    }
+  } catch {}
+
+  if (!mlOk) {
+    const mlAlive = isPidAlive(mlProc?.pid);
+    mlFailCount++;
+    if (!mlAlive || mlFailCount >= 3) {
+      log(`[SUPERVISOR] Restarting ML service (alive=${mlAlive}, fails=${mlFailCount})...`);
+      if (mlAlive) killTree(mlProc.pid);
+      mlFailCount = 0;
+      startMlService();
+    }
   }
 
+  let immichOk = false;
   try {
-    const res = await fetch(`http://127.0.0.1:${IMMICH_PORT}/api/server/ping`);
-    if (res.status !== 200) log('[WARN] Immich status ' + res.status);
-  } catch {
-    let alive = false;
-    if (immichProc?.pid) {
-      try {
-        process.kill(immichProc.pid, 0);
-        alive = true;
-      } catch {}
+    const res = await fetch(`http://127.0.0.1:${IMMICH_PORT}/api/server/ping`, { signal: AbortSignal.timeout(4000) });
+    if (res.status === 200) {
+      immichOk = true;
+      immichFailCount = 0;
+    } else {
+      log('[WARN] Immich status ' + res.status);
     }
-    if (!alive) {
-      log('[SUPERVISOR] Restarting Immich server...');
+  } catch {}
+
+  if (!immichOk) {
+    const alive = isPidAlive(immichProc?.pid);
+    immichFailCount++;
+    if (!alive || immichFailCount >= 4) {
+      log(`[SUPERVISOR] Restarting Immich server (alive=${alive}, fails=${immichFailCount})...`);
+      if (alive) {
+        killTree(immichProc.pid);
+        waitMs(1000);
+      }
+      immichFailCount = 0;
       startImmichServer();
     }
   }

@@ -339,6 +339,7 @@ export class DecryptedRangeStream extends Readable {
   private actualStart = 0;
   private actualEnd = 0;
   private reading = false;
+  private closePromise: Promise<void> | null = null;
 
   constructor({
     filepath,
@@ -353,58 +354,88 @@ export class DecryptedRangeStream extends Readable {
     kekOrResolveFn: KekResolver;
     highWaterMark?: number;
   }) {
-    super({ highWaterMark });
+    super({ highWaterMark, autoDestroy: true });
     this.filepath = filepath;
     this.reqStart = start;
     this.reqEnd = end;
     this.kekOrResolveFn = kekOrResolveFn;
   }
 
+  private closeFd(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    const fd = this.fd;
+    if (!fd) return Promise.resolve();
+    this.fd = null;
+    this.closePromise = fd
+      .close()
+      .catch(() => {})
+      .finally(() => {
+        this.closePromise = null;
+      });
+    return this.closePromise;
+  }
+
   private async _init(): Promise<boolean> {
-    this.fd = await fsPromises.open(this.filepath, 'r');
-    const stat = await this.fd.stat();
-    const diskSize = stat.size;
-    const payloadSize = diskSize - HEADER_SIZE;
-    this.numFullChunks = Math.floor(payloadSize / ENCRYPTED_CHUNK_SIZE);
-    this.lastCipherLen = payloadSize % ENCRYPTED_CHUNK_SIZE;
-    this.plainLength =
-      this.lastCipherLen > 0
-        ? this.numFullChunks * CHUNK_SIZE + (this.lastCipherLen - TAG_SIZE)
-        : this.numFullChunks * CHUNK_SIZE;
-
-    const headerBuf = Buffer.alloc(HEADER_SIZE);
-    await this.fd.read(headerBuf, 0, HEADER_SIZE, 0);
-    const header = parseHeader(headerBuf);
-    if (!header) {
-      throw new Error('Invalid IMMC header');
-    }
-
-    const kek = typeof this.kekOrResolveFn === 'function' ? await this.kekOrResolveFn(header) : this.kekOrResolveFn;
-    if (!kek) {
-      throw new Error('KEK not available for range decryption');
-    }
-
-    this.dek = unwrapDEK(kek, header.wrapIv, header.encDek, header.wrapTag);
-    this.fileIv = header.fileIv;
-
-    this.actualStart = Math.max(0, this.reqStart ?? 0);
-    this.actualEnd = Math.min(this.plainLength - 1, this.reqEnd ?? this.plainLength - 1);
-
-    if (this.actualStart > this.actualEnd || this.actualStart >= this.plainLength) {
-      this.push(null);
+    const fd = await fsPromises.open(this.filepath, 'r');
+    this.fd = fd;
+    if (this.destroyed) {
+      await this.closeFd();
       return false;
     }
 
-    this.currentChunk = Math.floor(this.actualStart / CHUNK_SIZE);
-    const endChunk = Math.floor(this.actualEnd / CHUNK_SIZE);
-    const totalChunks = this.lastCipherLen > 0 ? this.numFullChunks + 1 : this.numFullChunks;
-    this.finalEndChunk = Math.min(endChunk, totalChunks - 1);
-    this.initialized = true;
-    return true;
+    try {
+      const stat = await fd.stat();
+      const diskSize = stat.size;
+      const payloadSize = diskSize - HEADER_SIZE;
+      this.numFullChunks = Math.floor(payloadSize / ENCRYPTED_CHUNK_SIZE);
+      this.lastCipherLen = payloadSize % ENCRYPTED_CHUNK_SIZE;
+      this.plainLength =
+        this.lastCipherLen > 0
+          ? this.numFullChunks * CHUNK_SIZE + (this.lastCipherLen - TAG_SIZE)
+          : this.numFullChunks * CHUNK_SIZE;
+
+      const headerBuf = Buffer.alloc(HEADER_SIZE);
+      await fd.read(headerBuf, 0, HEADER_SIZE, 0);
+      const header = parseHeader(headerBuf);
+      if (!header) {
+        throw new Error('Invalid IMMC header');
+      }
+
+      const kek = typeof this.kekOrResolveFn === 'function' ? await this.kekOrResolveFn(header) : this.kekOrResolveFn;
+      if (this.destroyed) {
+        await this.closeFd();
+        return false;
+      }
+      if (!kek) {
+        throw new Error('KEK not available for range decryption');
+      }
+
+      this.dek = unwrapDEK(kek, header.wrapIv, header.encDek, header.wrapTag);
+      this.fileIv = header.fileIv;
+
+      this.actualStart = Math.max(0, this.reqStart ?? 0);
+      this.actualEnd = Math.min(this.plainLength - 1, this.reqEnd ?? this.plainLength - 1);
+
+      if (this.actualStart > this.actualEnd || this.actualStart >= this.plainLength) {
+        await this.closeFd();
+        this.push(null);
+        return false;
+      }
+
+      this.currentChunk = Math.floor(this.actualStart / CHUNK_SIZE);
+      const endChunk = Math.floor(this.actualEnd / CHUNK_SIZE);
+      const totalChunks = this.lastCipherLen > 0 ? this.numFullChunks + 1 : this.numFullChunks;
+      this.finalEndChunk = Math.min(endChunk, totalChunks - 1);
+      this.initialized = true;
+      return true;
+    } catch (err) {
+      await this.closeFd();
+      throw err;
+    }
   }
 
   override async _read(): Promise<void> {
-    if (this.reading) return;
+    if (this.reading || this.destroyed) return;
     this.reading = true;
 
     try {
@@ -417,13 +448,19 @@ export class DecryptedRangeStream extends Readable {
       }
 
       while (this.currentChunk <= this.finalEndChunk) {
+        if (this.destroyed || !this.fd) {
+          await this.closeFd();
+          this.reading = false;
+          return;
+        }
+
         const k = this.currentChunk;
         const isLast = k === this.numFullChunks;
         const chunkDiskLen = isLast ? this.lastCipherLen : ENCRYPTED_CHUNK_SIZE;
         const chunkDiskOffset = HEADER_SIZE + k * ENCRYPTED_CHUNK_SIZE;
 
         const cipherBuf = Buffer.alloc(chunkDiskLen);
-        const { bytesRead } = await this.fd!.read(cipherBuf, 0, chunkDiskLen, chunkDiskOffset);
+        const { bytesRead } = await this.fd.read(cipherBuf, 0, chunkDiskLen, chunkDiskOffset);
         if (bytesRead < chunkDiskLen) {
           throw new Error(`Unexpected EOF reading chunk ${k}`);
         }
@@ -452,8 +489,10 @@ export class DecryptedRangeStream extends Readable {
         }
       }
 
+      await this.closeFd();
       this.push(null);
     } catch (err) {
+      await this.closeFd();
       this.destroy(err as Error);
     } finally {
       this.reading = false;
@@ -461,14 +500,10 @@ export class DecryptedRangeStream extends Readable {
   }
 
   override _destroy(err: Error | null, callback: (error?: Error | null) => void): void {
-    if (this.fd) {
-      this.fd
-        .close()
-        .catch(() => {})
-        .finally(() => callback(err));
-    } else {
-      callback(err);
-    }
+    this.closeFd().then(
+      () => callback(err),
+      (closeErr) => callback(err ?? (closeErr as Error)),
+    );
   }
 }
 
