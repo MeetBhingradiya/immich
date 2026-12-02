@@ -21,6 +21,7 @@ import { SystemMetadataRepository } from 'src/repositories/system-metadata.repos
 import type { VideoInterfaces } from 'src/types.js';
 import { getAssetFile } from 'src/utils/asset.util.js';
 import { getConfig } from 'src/utils/config.js';
+import { getImmcPlainSize } from 'src/utils/immich-crypto.js';
 
 export interface MoveRequest {
   entityId: string;
@@ -280,8 +281,8 @@ export class StorageCore {
   ) {
     const oldStat = await this.storageRepository.stat(oldPath);
     const newStat = await this.storageRepository.stat(newPath);
-    const oldPathSize = assetInfo ? assetInfo.sizeInBytes : oldStat.size;
-    const newPathSize = newStat.size;
+    const oldPathSize = assetInfo ? assetInfo.sizeInBytes : (await getImmcPlainSize(oldPath)) ?? oldStat.size;
+    const newPathSize = (await getImmcPlainSize(newPath)) ?? newStat.size;
     this.logger.debug(`File size check: ${newPathSize} === ${oldPathSize}`);
     if (newPathSize !== oldPathSize) {
       this.logger.warn(`Unable to complete move. File size mismatch: ${newPathSize} !== ${oldPathSize}`);

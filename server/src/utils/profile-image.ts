@@ -5,6 +5,7 @@ import { SystemConfig } from 'src/dtos/config.dto.js';
 import { StorageFolder } from 'src/enum.js';
 import { CryptoRepository } from 'src/repositories/crypto.repository.js';
 import { MediaRepository } from 'src/repositories/media.repository.js';
+import { encryptFileInPlace } from 'src/utils/immich-crypto.js';
 
 type Repos = {
   media: MediaRepository;
@@ -38,6 +39,7 @@ export const generateProfileImage = async (
     },
     outputPath,
   );
+  await encryptFileInPlace(outputPath, userId);
 
   return outputPath;
 };

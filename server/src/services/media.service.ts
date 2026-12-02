@@ -41,6 +41,7 @@ import type {
 import { getAssetFile, getDimensions } from 'src/utils/asset.util.js';
 import { tokenizeForSearch } from 'src/utils/database.js';
 import { checkFaceVisibility, checkOcrVisibility } from 'src/utils/editor.js';
+import { encryptFileInPlace } from 'src/utils/immich-crypto.js';
 import { BaseConfig, ThumbnailConfig } from 'src/utils/media.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
 import { batched, clamp } from 'src/utils/misc.js';
@@ -387,6 +388,12 @@ export class MediaService extends BaseService {
     const decodedDimensions = { width: info.width, height: info.height };
     const fullsizeDimensions = useEdits ? getOutputDimensions(asset.edits, decodedDimensions) : decodedDimensions;
 
+    await Promise.all([
+      encryptFileInPlace(thumbnailFile.path, asset.ownerId),
+      encryptFileInPlace(previewFile.path, asset.ownerId),
+      fullsizeFile ? encryptFileInPlace(fullsizeFile.path, asset.ownerId) : Promise.resolve(false),
+    ]);
+
     return {
       files: fullsizeFile ? [previewFile, thumbnailFile, fullsizeFile] : [previewFile, thumbnailFile],
       thumbhash: outputs[0] as Buffer,
@@ -454,6 +461,7 @@ export class MediaService extends BaseService {
     };
 
     await this.mediaRepository.generateThumbnail(decoded, thumbnailOptions, thumbnailPath);
+    await encryptFileInPlace(thumbnailPath, ownerId);
     await this.personRepository.update({ ownerId, personGroupId, thumbnailPath });
 
     return JobStatus.Success;
@@ -537,6 +545,11 @@ export class MediaService extends BaseService {
       colorspace: image.colorspace,
       processInvalidImages,
     });
+
+    await Promise.all([
+      encryptFileInPlace(previewFile.path, asset.ownerId),
+      encryptFileInPlace(thumbnailFile.path, asset.ownerId),
+    ]);
 
     return {
       files: [previewFile, thumbnailFile],
@@ -634,6 +647,7 @@ export class MediaService extends BaseService {
     }
 
     this.logger.log(`Successfully encoded ${asset.id}`);
+    await encryptFileInPlace(output, asset.ownerId);
 
     await this.assetRepository.upsertFile({
       assetId: asset.id,

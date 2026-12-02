@@ -3,6 +3,7 @@ import { compareSync, hash } from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { createHash, createPublicKey, createVerify, randomBytes, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
+import { createDecryptStream, isImmcFileSync, resolveKEKForHeader } from 'src/utils/immich-crypto.js';
 
 @Injectable()
 export class CryptoRepository {
@@ -49,9 +50,16 @@ export class CryptoRepository {
     return new Promise<Buffer>((resolve, reject) => {
       const hash = createHash('sha1');
       const stream = createReadStream(filepath);
-      stream.on('error', (error) => reject(error));
-      stream.on('data', (chunk) => hash.update(chunk));
-      stream.on('end', () => resolve(hash.digest()));
+      const sourceStream =
+        typeof filepath === 'string' && isImmcFileSync(filepath)
+          ? stream.pipe(createDecryptStream((header) => resolveKEKForHeader(header, filepath)))
+          : stream;
+      if (sourceStream !== stream) {
+        stream.on('error', (error) => reject(error));
+      }
+      sourceStream.on('error', (error) => reject(error));
+      sourceStream.on('data', (chunk) => hash.update(chunk));
+      sourceStream.on('end', () => resolve(hash.digest()));
     });
   }
 

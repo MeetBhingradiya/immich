@@ -27,6 +27,7 @@ import type { ArgOf } from 'src/repositories/event.repository.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { JobItem, JobOf } from 'src/types.js';
 import { isAssetChecksumConstraint } from 'src/utils/database.js';
+import { encryptFileInPlace } from 'src/utils/immich-crypto.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
 import { withRetry } from 'src/utils/misc.js';
 
@@ -335,6 +336,7 @@ export class AssetUploadService extends BaseService {
 
     try {
       await withRetry(() => this.storageRepository.utimes(path, new Date(), fileModifiedAt));
+      await encryptFileInPlace(path, asset.ownerId);
       await this.eventRepository.emit('AssetCreate', { asset });
     } catch (error: any) {
       this.logger.error(`onComplete error for ${path}: ${error.message}`);

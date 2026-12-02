@@ -28,7 +28,52 @@ export type KekResolver = Buffer | ((header: ImmcHeader) => Buffer | null | Prom
 
 const kekCache = new Map<string, { kek: Buffer; expiresAt: number }>();
 const userKekMap = new Map<string, Buffer>();
+const userSaltMap = new Map<string, Buffer>();
+const inflightUserKeyProvisions = new Map<string, Promise<{ email: string; kek: Buffer; saltBuf: Buffer; created: boolean } | null>>();
 const negativeEscrowCache = new Map<string, number>();
+
+// Curated 256-word BIP-39 English subset (12 words = 96-bit entropy; human-readable & scrypt KDF hardened)
+const RECOVERY_WORDLIST = [
+  'abandon','ability','able','about','above','absent','absorb','abstract','absurd','abuse','access','accident',
+  'account','accuse','achieve','acid','acoustic','acquire','across','act','action','actor','actress','actual',
+  'adapt','add','addict','address','adjust','admit','adult','advance','advice','aerobic','affair','afford',
+  'afraid','again','age','agent','agree','ahead','aim','air','airport','aisle','alarm','album',
+  'alcohol','alert','alien','all','alley','allow','almost','alone','alpha','already','also','alter',
+  'always','amateur','amazing','among','amount','amused','analyst','anchor','ancient','anger','angle','angry',
+  'animal','ankle','announce','annual','another','answer','antenna','antique','anxiety','any','apart','apology',
+  'appear','apple','approve','april','arch','arctic','area','arena','argue','arm','armed','armor',
+  'army','around','arrange','arrest','arrive','arrow','art','artefact','artist','artwork','ask','aspect',
+  'assault','asset','assist','assume','asthma','athlete','atom','attack','attend','attitude','attract','auction',
+  'audit','august','aunt','author','auto','autumn','average','avocado','avoid','awake','aware','away',
+  'awesome','awful','awkward','axis','baby','bachelor','bacon','badge','bag','balance','balcony','ball',
+  'bamboo','banana','banner','bar','barely','bargain','barrel','base','basic','basket','battle','beach',
+  'bean','beauty','because','become','beef','before','begin','behave','behind','believe','below','belt',
+  'bench','benefit','best','betray','better','between','beyond','bicycle','bid','bike','bind','biology',
+  'bird','birth','bitter','black','blade','blame','blanket','blast','bleak','bless','blind','blood',
+  'blossom','blouse','blue','blur','blush','board','boat','body','boil','bomb','bone','bonus',
+  'book','boost','border','boring','borrow','boss','bottom','bounce','box','boy','bracket','brain',
+  'brand','brass','brave','bread','breeze','brick','bridge','brief','bright','bring','brisk','broccoli',
+  'broken','bronze','broom','brother','brown','brush','bubble','buddy','budget','buffalo','build','bulb',
+  'bulk','bullet','bundle','bunker','burden','burger','burst','bus','business','busy','butter','buyer',
+  'buzz','cabbage','cabin','cable','cactus','cage','cake','call','calm','camera','camp','can',
+  'canal','cancel','candy','cannon','canoe','canvas','canyon','capable','capital','captain','car','carbon',
+  'card','cargo','carpet','carry','cart','case','cash','casino','castle','casual','cat','catalog',
+  'catch','category','cattle','caught','cause','caution','cave','ceiling','celery','cement','census','century',
+  'cereal','certain','chair','chalk','champion','change','chaos','chapter','charge','chase','chat','cheap',
+  'check','cheese','chef','cherry','chest','chicken','chief','child','chimney','choice','choose','chronic',
+  'chuckle','chunk','churn','cigar','cinnamon','circle','citizen','city','civil','claim','clap','clarify',
+  'claw','clay','clean','clerk','clever','click','client','cliff','climb','clinic','clip','clock',
+  'clog','close','cloth','cloud','clown','club','clump','cluster','clutch','coach','coast','coconut',
+];
+
+export function generateRecoveryPhrase(): string {
+  const bytes = crypto.randomBytes(12);
+  const words: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    words.push(RECOVERY_WORDLIST[bytes[i]]);
+  }
+  return words.join(' ');
+}
 
 interface ImmichUserRecord {
   id: string;
@@ -71,11 +116,15 @@ function getSsoConfig() {
   };
 }
 
-async function getActiveUsers(): Promise<ImmichUserRecord[]> {
-  if (cachedUsers && Date.now() < cachedUsers.expiresAt) {
+export async function invalidateUserRosterCache(): Promise<void> {
+  cachedUsers = null;
+}
+
+async function getActiveUsers(forceRefresh = false): Promise<ImmichUserRecord[]> {
+  if (!forceRefresh && cachedUsers && Date.now() < cachedUsers.expiresAt) {
     return cachedUsers.rows;
   }
-  if (inflightUsersPromise) return inflightUsersPromise;
+  if (!forceRefresh && inflightUsersPromise) return inflightUsersPromise;
 
   inflightUsersPromise = (async () => {
     const host = readEnvWithFallback('DB_HOSTNAME') || '127.0.0.1';
@@ -423,7 +472,7 @@ export class DecryptedRangeStream extends Readable {
   }
 }
 
-export function createEncryptStream(kek: Buffer, salt = crypto.randomBytes(16)): Transform {
+export function createEncryptStream(kek: Buffer, salt: Buffer = crypto.randomBytes(16)): Transform {
   const fileIv = crypto.randomBytes(12);
   const dek = crypto.randomBytes(32);
   const { wrapIv, encDek, wrapTag } = wrapDEK(kek, dek);
@@ -721,37 +770,193 @@ export async function resolveKEKForHeader(
   }
 
   // 3. Load Immich accounts dynamically from DB & prioritize path-matching user -> admins -> remaining users
-  const users = await getActiveUsers();
   const normalizedPath = filepath.replace(/\\/g, '/').toLowerCase();
   const pathSegments = new Set(normalizedPath.split('/').filter(Boolean));
 
-  const ranked = [...users].sort((a, b) => {
-    const aMatch = pathSegments.has(a.id.toLowerCase()) || (a.storageLabel ? pathSegments.has(a.storageLabel.toLowerCase()) : false);
-    const bMatch = pathSegments.has(b.id.toLowerCase()) || (b.storageLabel ? pathSegments.has(b.storageLabel.toLowerCase()) : false);
-    if (aMatch !== bMatch) return aMatch ? -1 : 1;
-    if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
-    return 0;
-  });
+  const tryUsers = async (forceRefresh: boolean): Promise<Buffer | null> => {
+    const users = await getActiveUsers(forceRefresh);
+    const ranked = [...users].sort((a, b) => {
+      const aMatch = pathSegments.has(a.id.toLowerCase()) || (a.storageLabel ? pathSegments.has(a.storageLabel.toLowerCase()) : false);
+      const bMatch = pathSegments.has(b.id.toLowerCase()) || (b.storageLabel ? pathSegments.has(b.storageLabel.toLowerCase()) : false);
+      if (aMatch !== bMatch) return aMatch ? -1 : 1;
+      if (a.isAdmin !== b.isAdmin) return a.isAdmin ? -1 : 1;
+      return 0;
+    });
 
-  for (const user of ranked) {
-    const emailKey = user.email.toLowerCase();
-    let kek = userKekMap.get(emailKey) ?? null;
-    if (!kek) {
-      const escrow = await fetchEscrowFromSSO(user.email);
-      if (escrow?.mnemonic && escrow?.salt) {
-        kek = deriveKEK(escrow.mnemonic, Buffer.from(escrow.salt, 'hex'));
-        userKekMap.set(emailKey, kek);
-        setCachedKEK(`user:${emailKey}`, kek);
+    for (const user of ranked) {
+      const emailKey = user.email.toLowerCase();
+      let kek = userKekMap.get(emailKey) ?? null;
+      if (!kek) {
+        const escrow = await fetchEscrowFromSSO(user.email);
+        if (escrow?.mnemonic && escrow?.salt) {
+          const saltBuf = Buffer.from(escrow.salt, 'hex');
+          kek = deriveKEK(escrow.mnemonic, saltBuf);
+          userKekMap.set(emailKey, kek);
+          userSaltMap.set(emailKey, saltBuf);
+          setCachedKEK(`user:${emailKey}`, kek);
+        }
+      }
+      if (kek && canUnwrap(kek)) {
+        setCachedKEK(saltHex, kek);
+        return kek;
       }
     }
-    if (kek && canUnwrap(kek)) {
-      setCachedKEK(saltHex, kek);
-      return kek;
+    return null;
+  };
+
+  const foundCached = await tryUsers(false);
+  if (foundCached) return foundCached;
+
+  const foundRefreshed = await tryUsers(true);
+  if (foundRefreshed) return foundRefreshed;
+
+  console.error(`[ImmichCrypto] Unable to unlock IMMC file "${filepath}" (salt=${saltHex})`);
+  return null;
+}
+
+export async function ensureUserEncryptionKey(
+  userIdOrEmail?: string | null,
+  filepathHint?: string,
+): Promise<{ email: string; kek: Buffer; saltBuf: Buffer; created: boolean } | null> {
+  let targetUser: ImmichUserRecord | undefined;
+  let users = await getActiveUsers();
+
+  const findTarget = (list: ImmichUserRecord[]): ImmichUserRecord | undefined => {
+    if (userIdOrEmail) {
+      const needle = userIdOrEmail.trim().toLowerCase();
+      const direct = list.find(
+        (u) => u.id.toLowerCase() === needle || u.email.toLowerCase() === needle || u.storageLabel?.toLowerCase() === needle,
+      );
+      if (direct) return direct;
     }
+    if (filepathHint) {
+      const segments = new Set(filepathHint.replace(/\\/g, '/').toLowerCase().split('/').filter(Boolean));
+      const matched = list.find(
+        (u) => segments.has(u.id.toLowerCase()) || (u.storageLabel ? segments.has(u.storageLabel.toLowerCase()) : false),
+      );
+      if (matched) return matched;
+    }
+    return undefined;
+  };
+
+  targetUser = findTarget(users);
+  if (!targetUser && userIdOrEmail) {
+    users = await getActiveUsers(true);
+    targetUser = findTarget(users);
+  }
+  if (!targetUser) {
+    targetUser = users.find((u) => u.isAdmin) ?? users[0];
   }
 
-  console.error(`[ImmichCrypto] Unable to unlock IMMC file "${filepath}" (salt=${saltHex}, usersChecked=${ranked.length})`);
-  return null;
+  const email = targetUser?.email ?? (userIdOrEmail && userIdOrEmail.includes('@') ? userIdOrEmail.trim() : '');
+  if (!email) {
+    return null;
+  }
+
+  const emailKey = email.toLowerCase();
+  const cachedKek = userKekMap.get(emailKey);
+  const cachedSalt = userSaltMap.get(emailKey);
+  if (cachedKek && cachedSalt) {
+    return { email, kek: cachedKek, saltBuf: cachedSalt, created: false };
+  }
+
+  const existingInflight = inflightUserKeyProvisions.get(emailKey);
+  if (existingInflight) return existingInflight;
+
+  const provisionPromise = (async () => {
+    negativeEscrowCache.delete(emailKey);
+    const existing = await fetchEscrowFromSSO(email);
+    if (existing?.mnemonic && existing?.salt) {
+      const saltBuf = Buffer.from(existing.salt, 'hex');
+      const kek = deriveKEK(existing.mnemonic, saltBuf);
+      userKekMap.set(emailKey, kek);
+      userSaltMap.set(emailKey, saltBuf);
+      setCachedKEK(`user:${emailKey}`, kek);
+      return { email, kek, saltBuf, created: false };
+    }
+
+    const mnemonic = generateRecoveryPhrase();
+    const saltHex = crypto.randomBytes(16).toString('hex');
+    const saltBuf = Buffer.from(saltHex, 'hex');
+    const kek = deriveKEK(mnemonic, saltBuf);
+    const keyFingerprint = crypto.createHash('sha256').update(kek).digest('hex');
+
+    const ok = await syncEscrowToSSO(email, mnemonic, saltHex, keyFingerprint);
+    if (!ok) {
+      throw new Error(`SSO Vault refused to store recovery key for ${email}`);
+    }
+
+    const verify = await fetchEscrowFromSSO(email);
+    if (!verify?.mnemonic || verify.mnemonic.trim() !== mnemonic || verify.salt !== saltHex) {
+      throw new Error(`SSO Vault read-back verification failed for ${email}`);
+    }
+
+    userKekMap.set(emailKey, kek);
+    userSaltMap.set(emailKey, saltBuf);
+    setCachedKEK(`user:${emailKey}`, kek);
+    console.log(`[ImmichCrypto] Auto-provisioned & verified encryption key for ${email}`);
+    return { email, kek, saltBuf, created: true };
+  })();
+
+  inflightUserKeyProvisions.set(emailKey, provisionPromise);
+  try {
+    return await provisionPromise;
+  } finally {
+    inflightUserKeyProvisions.delete(emailKey);
+  }
+}
+
+export async function encryptFileInPlace(filepath: string, ownerIdOrEmail?: string | null): Promise<boolean> {
+  if (!filepath || !existsSync(filepath)) return false;
+  if (filepath.toLowerCase().endsWith('.xmp')) return false;
+
+  const stat = await fsPromises.stat(filepath);
+  if (!stat.isFile() || stat.size === 0) return false;
+  if (await isImmcFile(filepath)) return false;
+
+  const keyInfo = await ensureUserEncryptionKey(ownerIdOrEmail, filepath);
+  if (!keyInfo) {
+    throw new Error(`No encryption key available for ${filepath} (owner=${ownerIdOrEmail ?? 'unknown'})`);
+  }
+
+  const tmpPath = `${filepath}.${crypto.randomUUID().slice(0, 8)}.enc.tmp`;
+  const bakPath = `${filepath}.${crypto.randomUUID().slice(0, 8)}.orig.bak`;
+
+  try {
+    await pipeline(createReadStream(filepath), createEncryptStream(keyInfo.kek, keyInfo.saltBuf), createWriteStream(tmpPath));
+
+    const fd = await fsPromises.open(tmpPath, 'r');
+    try {
+      const hdrBuf = Buffer.alloc(HEADER_SIZE);
+      await fd.read(hdrBuf, 0, HEADER_SIZE, 0);
+      const parsed = parseHeader(hdrBuf);
+      if (!parsed) {
+        throw new Error(`Encrypted output failed IMMC header check: ${tmpPath}`);
+      }
+      unwrapDEK(keyInfo.kek, parsed.wrapIv, parsed.encDek, parsed.wrapTag);
+    } finally {
+      await fd.close();
+    }
+
+    await fsPromises.rename(filepath, bakPath);
+    try {
+      await fsPromises.rename(tmpPath, filepath);
+      await fsPromises.utimes(filepath, stat.atime, stat.mtime);
+      await fsPromises.unlink(bakPath).catch(() => {});
+    } catch (swapErr) {
+      if (existsSync(bakPath)) {
+        await fsPromises.unlink(filepath).catch(() => {});
+        await fsPromises.rename(bakPath, filepath).catch(() => {});
+      }
+      throw swapErr;
+    }
+    return true;
+  } catch (err) {
+    if (existsSync(tmpPath)) {
+      await fsPromises.unlink(tmpPath).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 export async function getImmcPlainSize(filepath: string): Promise<number | null> {

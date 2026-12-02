@@ -7,12 +7,11 @@ import {
   HEADER_SIZE,
   createDecryptStream,
   createEncryptStream,
-  deriveKEK,
+  ensureUserEncryptionKey,
   fetchEscrowFromSSO,
   isImmcFileSync,
   parseHeader,
   resolveKEKForHeader,
-  syncEscrowToSSO,
   unwrapDEK,
 } from '../server/dist/utils/immich-crypto.js';
 
@@ -20,48 +19,6 @@ const APP_DIR = path.resolve(import.meta.dir, '..');
 const SERVER_DIR = path.join(APP_DIR, 'server');
 const STACK_DIR = path.join(APP_DIR, 'stack');
 const CHECKPOINT_FILE = path.join(STACK_DIR, 'migration_checkpoint.json');
-
-// Curated 256-word BIP-39 English subset (12 words = 96-bit entropy; human-readable & scrypt KDF hardened)
-const WORDLIST = [
-  'abandon','ability','able','about','above','absent','absorb','abstract','absurd','abuse','access','accident',
-  'account','accuse','achieve','acid','acoustic','acquire','across','act','action','actor','actress','actual',
-  'adapt','add','addict','address','adjust','admit','adult','advance','advice','aerobic','affair','afford',
-  'afraid','again','age','agent','agree','ahead','aim','air','airport','aisle','alarm','album',
-  'alcohol','alert','alien','all','alley','allow','almost','alone','alpha','already','also','alter',
-  'always','amateur','amazing','among','amount','amused','analyst','anchor','ancient','anger','angle','angry',
-  'animal','ankle','announce','annual','another','answer','antenna','antique','anxiety','any','apart','apology',
-  'appear','apple','approve','april','arch','arctic','area','arena','argue','arm','armed','armor',
-  'army','around','arrange','arrest','arrive','arrow','art','artefact','artist','artwork','ask','aspect',
-  'assault','asset','assist','assume','asthma','athlete','atom','attack','attend','attitude','attract','auction',
-  'audit','august','aunt','author','auto','autumn','average','avocado','avoid','awake','aware','away',
-  'awesome','awful','awkward','axis','baby','bachelor','bacon','badge','bag','balance','balcony','ball',
-  'bamboo','banana','banner','bar','barely','bargain','barrel','base','basic','basket','battle','beach',
-  'bean','beauty','because','become','beef','before','begin','behave','behind','believe','below','belt',
-  'bench','benefit','best','betray','better','between','beyond','bicycle','bid','bike','bind','biology',
-  'bird','birth','bitter','black','blade','blame','blanket','blast','bleak','bless','blind','blood',
-  'blossom','blouse','blue','blur','blush','board','boat','body','boil','bomb','bone','bonus',
-  'book','boost','border','boring','borrow','boss','bottom','bounce','box','boy','bracket','brain',
-  'brand','brass','brave','bread','breeze','brick','bridge','brief','bright','bring','brisk','broccoli',
-  'broken','bronze','broom','brother','brown','brush','bubble','buddy','budget','buffalo','build','bulb',
-  'bulk','bullet','bundle','bunker','burden','burger','burst','bus','business','busy','butter','buyer',
-  'buzz','cabbage','cabin','cable','cactus','cage','cake','call','calm','camera','camp','can',
-  'canal','cancel','candy','cannon','canoe','canvas','canyon','capable','capital','captain','car','carbon',
-  'card','cargo','carpet','carry','cart','case','cash','casino','castle','casual','cat','catalog',
-  'catch','category','cattle','caught','cause','caution','cave','ceiling','celery','cement','census','century',
-  'cereal','certain','chair','chalk','champion','change','chaos','chapter','charge','chase','chat','cheap',
-  'check','cheese','chef','cherry','chest','chicken','chief','child','chimney','choice','choose','chronic',
-  'chuckle','chunk','churn','cigar','cinnamon','circle','citizen','city','civil','claim','clap','clarify',
-  'claw','clay','clean','clerk','clever','click','client','cliff','climb','clinic','clip','clock',
-  'clog','close','cloth','cloud','clown','club','clump','cluster','clutch','coach','coast','coconut',
-];
-
-function generateRecoveryPhrase() {
-  const words = [];
-  for (let i = 0; i < 12; i++) {
-    words.push(WORDLIST[crypto.randomInt(0, WORDLIST.length)]);
-  }
-  return words.join(' ');
-}
 
 function loadEnv(envPath) {
   if (!fs.existsSync(envPath)) return;
@@ -110,34 +67,6 @@ async function decryptAndHash(filepath, kek) {
     hash.update(chunk);
   }
   return hash.digest('hex');
-}
-
-async function ensureUserEscrow(email) {
-  let escrow = await fetchEscrowFromSSO(email);
-  if (escrow?.mnemonic && escrow?.salt) {
-    const saltBuf = Buffer.from(escrow.salt, 'hex');
-    const kek = deriveKEK(escrow.mnemonic, saltBuf);
-    return { email, kek, saltBuf, created: false };
-  }
-
-  const mnemonic = generateRecoveryPhrase();
-  const saltBuf = crypto.randomBytes(16);
-  const saltHex = saltBuf.toString('hex');
-  const kek = deriveKEK(mnemonic, saltBuf);
-  const fingerprint = crypto.createHash('sha256').update(kek).digest('hex').slice(0, 16);
-
-  const synced = await syncEscrowToSSO(email, mnemonic, saltHex, fingerprint);
-  if (!synced) {
-    throw new Error(`SSO Vault sync FAILED for ${email} — aborting before touching any files!`);
-  }
-
-  // Strict read-back verification from cloud vault
-  const readBack = await fetchEscrowFromSSO(email);
-  if (!readBack || readBack.mnemonic !== mnemonic || readBack.salt !== saltHex) {
-    throw new Error(`SSO Vault read-back verification FAILED for ${email} — aborting!`);
-  }
-
-  return { email, kek, saltBuf, created: true };
 }
 
 async function encryptFileZeroLoss(filepath, userKek, userSaltBuf, cp) {
@@ -253,8 +182,8 @@ async function main() {
 
     let userVault = null;
     if (provisionKeys) {
-      userVault = await ensureUserEscrow(user.email);
-      console.log(`  [SSO VAULT] ${userVault.created ? 'Provisioned & Verified NEW 12-word recovery key' : 'Loaded existing recovery key'}`);
+      userVault = await ensureUserEncryptionKey(user.email);
+      console.log(`  [SSO VAULT] ${userVault?.created ? 'Provisioned & Verified NEW 12-word recovery key' : 'Loaded existing recovery key'}`);
     } else {
       const existing = await fetchEscrowFromSSO(user.email);
       console.log(`  [SSO VAULT] ${existing?.mnemonic ? 'Key exists' : 'No key yet (will provision during live run)'}`);

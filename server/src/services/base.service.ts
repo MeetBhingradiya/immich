@@ -1,4 +1,5 @@
 import { UserMetadataKey } from 'src/enum.js';
+import { ensureUserEncryptionKey, invalidateUserRosterCache } from 'src/utils/immich-crypto.js';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Insertable } from 'kysely';
 import sanitize from 'sanitize-filename';
@@ -368,6 +369,10 @@ export class BaseService {
         },
       });
     } catch {}
+    await invalidateUserRosterCache();
+    ensureUserEncryptionKey(user.email).catch((error) =>
+      this.logger.warn(`Failed to pre-provision encryption key for ${user.email}: ${(error as Error).message}`),
+    );
     await this.eventRepository.emit('UserCreate', user);
 
     return user;

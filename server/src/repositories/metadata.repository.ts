@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { BinaryField, DefaultReadTaskOptions, ExifTool, ReadTaskOptions, Tags } from 'exiftool-vendored';
 import geotz from 'geo-tz';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { withDecryptedTempFile } from 'src/utils/immich-crypto.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
 
 interface ExifDuration {
@@ -129,14 +130,16 @@ export class MetadataRepository {
   readTags(path: string): Promise<ImmichTags> {
     const options: ReadTaskOptions | undefined = mimeTypes.isVideo(path) ? { readArgs: ['-ee'] } : undefined;
 
-    return this.exiftool.read(path, options).catch((error) => {
-      this.logger.warn(`Error reading exif data (${path}): ${error}\n${error?.stack}`);
-      return {};
-    }) as Promise<ImmichTags>;
+    return withDecryptedTempFile(path, (plainPath) =>
+      this.exiftool.read(plainPath, options).catch((error) => {
+        this.logger.warn(`Error reading exif data (${path}): ${error}\n${error?.stack}`);
+        return {};
+      }),
+    ) as Promise<ImmichTags>;
   }
 
   extractBinaryTag(path: string, tagName: string): Promise<Buffer> {
-    return this.exiftool.extractBinaryTagToBuffer(tagName, path);
+    return withDecryptedTempFile(path, (plainPath) => this.exiftool.extractBinaryTagToBuffer(tagName, plainPath));
   }
 
   async writeTags(path: string, tags: Partial<Tags>): Promise<void> {
