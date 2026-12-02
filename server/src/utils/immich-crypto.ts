@@ -1,5 +1,19 @@
 import crypto from 'node:crypto';
-import { closeSync, createReadStream, createWriteStream, existsSync, openSync, readFileSync, readSync, unlinkSync } from 'node:fs';
+import {
+  close as fsClose,
+  closeSync,
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  fstat as fsFstat,
+  open as fsOpen,
+  openSync,
+  read as fsRead,
+  readFileSync,
+  readSync,
+  Stats,
+  unlinkSync,
+} from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -259,17 +273,41 @@ export function isImmcFileSync(filepath: string): boolean {
 
 export async function isImmcFile(filepath: string): Promise<boolean> {
   try {
-    const fd = await fsPromises.open(filepath, 'r');
+    const fd = await openFd(filepath, 'r');
     try {
       const magicBuf = Buffer.alloc(4);
-      await fd.read(magicBuf, 0, 4, 0);
+      await readFd(fd, magicBuf, 0, 4, 0);
       return magicBuf.toString('ascii') === 'IMMC';
     } finally {
-      await fd.close();
+      await closeNumericFd(fd).catch(() => {});
     }
   } catch {
     return false;
   }
+}
+
+function openFd(filepath: string, flags: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    fsOpen(filepath, flags, (err, fd) => (err ? reject(err) : resolve(fd)));
+  });
+}
+
+function fstatFd(fd: number): Promise<Stats> {
+  return new Promise((resolve, reject) => {
+    fsFstat(fd, (err, stats) => (err ? reject(err) : resolve(stats)));
+  });
+}
+
+function readFd(fd: number, buffer: Buffer, offset: number, length: number, position: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    fsRead(fd, buffer, offset, length, position, (err, bytesRead) => (err ? reject(err) : resolve(bytesRead)));
+  });
+}
+
+function closeNumericFd(fd: number): Promise<void> {
+  return new Promise((resolve) => {
+    fsClose(fd, () => resolve());
+  });
 }
 
 export function getPlaintextLength(diskSize: number): number {
@@ -327,7 +365,7 @@ export class DecryptedRangeStream extends Readable {
   private readonly reqStart?: number;
   private readonly reqEnd?: number;
   private readonly kekOrResolveFn: KekResolver;
-  private fd: fsPromises.FileHandle | null = null;
+  private fd: number | null = null;
   private initialized = false;
   private currentChunk = 0;
   private finalEndChunk = 0;
@@ -364,19 +402,16 @@ export class DecryptedRangeStream extends Readable {
   private closeFd(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     const fd = this.fd;
-    if (!fd) return Promise.resolve();
+    if (fd === null) return Promise.resolve();
     this.fd = null;
-    this.closePromise = fd
-      .close()
-      .catch(() => {})
-      .finally(() => {
-        this.closePromise = null;
-      });
+    this.closePromise = closeNumericFd(fd).finally(() => {
+      this.closePromise = null;
+    });
     return this.closePromise;
   }
 
   private async _init(): Promise<boolean> {
-    const fd = await fsPromises.open(this.filepath, 'r');
+    const fd = await openFd(this.filepath, 'r');
     this.fd = fd;
     if (this.destroyed) {
       await this.closeFd();
@@ -384,7 +419,7 @@ export class DecryptedRangeStream extends Readable {
     }
 
     try {
-      const stat = await fd.stat();
+      const stat = await fstatFd(fd);
       const diskSize = stat.size;
       const payloadSize = diskSize - HEADER_SIZE;
       this.numFullChunks = Math.floor(payloadSize / ENCRYPTED_CHUNK_SIZE);
@@ -395,7 +430,7 @@ export class DecryptedRangeStream extends Readable {
           : this.numFullChunks * CHUNK_SIZE;
 
       const headerBuf = Buffer.alloc(HEADER_SIZE);
-      await fd.read(headerBuf, 0, HEADER_SIZE, 0);
+      await readFd(fd, headerBuf, 0, HEADER_SIZE, 0);
       const header = parseHeader(headerBuf);
       if (!header) {
         throw new Error('Invalid IMMC header');
@@ -448,7 +483,7 @@ export class DecryptedRangeStream extends Readable {
       }
 
       while (this.currentChunk <= this.finalEndChunk) {
-        if (this.destroyed || !this.fd) {
+        if (this.destroyed || this.fd === null) {
           await this.closeFd();
           this.reading = false;
           return;
@@ -460,7 +495,7 @@ export class DecryptedRangeStream extends Readable {
         const chunkDiskOffset = HEADER_SIZE + k * ENCRYPTED_CHUNK_SIZE;
 
         const cipherBuf = Buffer.alloc(chunkDiskLen);
-        const { bytesRead } = await this.fd.read(cipherBuf, 0, chunkDiskLen, chunkDiskOffset);
+        const bytesRead = await readFd(this.fd, cipherBuf, 0, chunkDiskLen, chunkDiskOffset);
         if (bytesRead < chunkDiskLen) {
           throw new Error(`Unexpected EOF reading chunk ${k}`);
         }

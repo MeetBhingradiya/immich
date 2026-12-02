@@ -115,7 +115,15 @@ export const sendFile = async (
         if (!res.headersSent) res.status(500).end();
         else res.destroy(err);
       });
-      res.on('close', () => stream.destroy());
+      const destroyStream = () => {
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+      };
+      res.on('close', destroyStream);
+      res.on('error', destroyStream);
+      res.req?.on('close', destroyStream);
+      res.req?.on('aborted', destroyStream);
       stream.pipe(res);
       return;
     }
