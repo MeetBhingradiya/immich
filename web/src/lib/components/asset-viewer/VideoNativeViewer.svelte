@@ -279,6 +279,8 @@
   });
 
   onDestroy(() => {
+    clearPreviewTimers();
+    previewFrameCache.clear();
     if (videoPlayer) {
       videoPlayer.src = '';
     }
@@ -340,7 +342,10 @@
   // so manually emit events on seek to update it immediately.
   const onSeeking = (event: Event) => event.currentTarget?.dispatchEvent(new Event('timeupdate'));
 
-  // Video Scrubber / Hover Thumbnail Preview (YouTube Precise Seeking)
+  // Video Scrubber / Hover Thumbnail Preview (Throttled + Client-Side Frame Cache)
+  const PREVIEW_SEEK_THROTTLE_MS = 180;
+  const PREVIEW_SEEK_TIMEOUT_MS = 1800;
+
   let controlsContainer: HTMLElement | undefined = $state();
   let controlsWidth = $state(0);
   let previewX = $state(0);
@@ -348,12 +353,43 @@
   let isPreviewing = $state(false);
   let isScrubbing = $state(false);
   let previewVideo: HTMLVideoElement | undefined = $state();
-  let seekPending = false;
-  let queuedPreviewTime = 0;
+  let activePreviewImg: string | null = $state(null);
+
+  const previewFrameCache = new Map<number, string>();
+  let seekInFlight = false;
+  let queuedBucketTime: number | null = null;
+  let lastSeekAt = 0;
+  let previewThrottleTimer: ReturnType<typeof setTimeout> | undefined;
+  let previewSafetyTimer: ReturnType<typeof setTimeout> | undefined;
+  let seekingBucketTime: number | null = null;
+  let lastAssetId = '';
 
   const isPortrait = $derived(!!(asset.width && asset.height && asset.width < asset.height));
   const previewCardWidth = $derived(isPortrait ? 112 : 192);
   const previewCardHeight = $derived(isPortrait ? 192 : 108);
+
+  const clearPreviewTimers = () => {
+    if (previewThrottleTimer) {
+      clearTimeout(previewThrottleTimer);
+      previewThrottleTimer = undefined;
+    }
+    if (previewSafetyTimer) {
+      clearTimeout(previewSafetyTimer);
+      previewSafetyTimer = undefined;
+    }
+  };
+
+  $effect(() => {
+    if (assetId !== lastAssetId) {
+      lastAssetId = assetId;
+      clearPreviewTimers();
+      previewFrameCache.clear();
+      activePreviewImg = null;
+      seekInFlight = false;
+      queuedBucketTime = null;
+      seekingBucketTime = null;
+    }
+  });
 
   const clampedPreviewX = $derived.by(() => {
     const half = previewCardWidth / 2;
@@ -373,23 +409,106 @@
     return `${m}:${s.toString().padStart(2, '0')}`;
   };
 
-  const updatePreviewTime = (time: number) => {
-    queuedPreviewTime = time;
-    if (!previewVideo || seekPending) return;
+  const getBucketTime = (time: number, duration: number) => {
+    const step = Math.max(1, Math.round((duration || 60) / 60));
+    const clamped = Math.max(0, Math.min(duration || time, time));
+    return Math.round(clamped / step) * step;
+  };
 
-    seekPending = true;
-    requestAnimationFrame(() => {
-      if (previewVideo && isFinite(queuedPreviewTime)) {
-        try {
-          if ('fastSeek' in previewVideo && typeof (previewVideo as any).fastSeek === 'function') {
-            (previewVideo as any).fastSeek(queuedPreviewTime);
-          } else {
-            previewVideo.currentTime = queuedPreviewTime;
-          }
-        } catch {}
+  const capturePreviewFrame = (bucketTime: number) => {
+    if (!previewVideo || previewVideo.readyState < 2 || !previewVideo.videoWidth || !previewVideo.videoHeight) {
+      return;
+    }
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = previewCardWidth * 2;
+      canvas.height = previewCardHeight * 2;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const scale = Math.min(canvas.width / previewVideo.videoWidth, canvas.height / previewVideo.videoHeight);
+      const drawW = previewVideo.videoWidth * scale;
+      const drawH = previewVideo.videoHeight * scale;
+      const dx = (canvas.width - drawW) / 2;
+      const dy = (canvas.height - drawH) / 2;
+      ctx.drawImage(previewVideo, dx, dy, drawW, drawH);
+
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+      previewFrameCache.set(bucketTime, dataUrl);
+      activePreviewImg = dataUrl;
+    } catch {}
+  };
+
+  const flushPreviewSeek = () => {
+    previewThrottleTimer = undefined;
+    if (!previewVideo || seekInFlight || queuedBucketTime === null) return;
+
+    const target = queuedBucketTime;
+    queuedBucketTime = null;
+
+    if (previewFrameCache.has(target)) {
+      activePreviewImg = previewFrameCache.get(target) ?? null;
+      return;
+    }
+
+    const elapsed = Date.now() - lastSeekAt;
+    if (elapsed < PREVIEW_SEEK_THROTTLE_MS) {
+      queuedBucketTime = target;
+      previewThrottleTimer = setTimeout(flushPreviewSeek, PREVIEW_SEEK_THROTTLE_MS - elapsed);
+      return;
+    }
+
+    seekInFlight = true;
+    seekingBucketTime = target;
+    lastSeekAt = Date.now();
+
+    if (previewSafetyTimer) clearTimeout(previewSafetyTimer);
+    previewSafetyTimer = setTimeout(() => {
+      seekInFlight = false;
+      seekingBucketTime = null;
+      if (queuedBucketTime !== null) flushPreviewSeek();
+    }, PREVIEW_SEEK_TIMEOUT_MS);
+
+    try {
+      if ('fastSeek' in previewVideo && typeof (previewVideo as any).fastSeek === 'function') {
+        (previewVideo as any).fastSeek(target);
+      } else {
+        previewVideo.currentTime = target;
       }
-      seekPending = false;
-    });
+    } catch {
+      seekInFlight = false;
+      seekingBucketTime = null;
+    }
+  };
+
+  const handlePreviewSeeked = () => {
+    if (previewSafetyTimer) {
+      clearTimeout(previewSafetyTimer);
+      previewSafetyTimer = undefined;
+    }
+    if (seekingBucketTime !== null) {
+      capturePreviewFrame(seekingBucketTime);
+    }
+    seekInFlight = false;
+    seekingBucketTime = null;
+    if (queuedBucketTime !== null && isPreviewing) {
+      previewThrottleTimer = setTimeout(flushPreviewSeek, 40);
+    }
+  };
+
+  const updatePreviewTime = (time: number, duration: number) => {
+    const bucket = getBucketTime(time, duration);
+    if (previewFrameCache.has(bucket)) {
+      activePreviewImg = previewFrameCache.get(bucket) ?? null;
+      queuedBucketTime = null;
+      return;
+    }
+
+    queuedBucketTime = bucket;
+    if (!previewVideo || seekInFlight || previewThrottleTimer) return;
+
+    const waitMs = Math.max(0, PREVIEW_SEEK_THROTTLE_MS - (Date.now() - lastSeekAt));
+    previewThrottleTimer = setTimeout(flushPreviewSeek, waitMs);
   };
 
   const handleTimeRangePointerMove = (e: PointerEvent) => {
@@ -404,7 +523,7 @@
     previewX = e.clientX - containerRect.left;
     previewTime = pct * duration;
     isPreviewing = true;
-    updatePreviewTime(previewTime);
+    updatePreviewTime(previewTime, duration);
   };
 
   const handleTimeRangePointerLeave = () => {
@@ -592,12 +711,15 @@
             class="pointer-events-none absolute inset-x-0 bottom-0 -z-10 h-48 bg-black/80 mask-smoothstep-to-top"
           ></div>
 
-          <!-- YouTube-Style Hover/Scrub Video Preview Tooltip -->
-          {#if isPreviewing && assetFileUrl}
+          <!-- YouTube-Style Hover/Scrub Video Preview Tooltip (Persistent Decoder + Cached Frame) -->
+          {#if assetFileUrl}
             <div
-              class="pointer-events-none absolute bottom-11 z-30 flex flex-col items-center transition-all duration-75 ease-out select-none"
+              class="pointer-events-none absolute bottom-11 z-30 flex flex-col items-center transition-opacity duration-75 ease-out select-none {isPreviewing
+                ? 'opacity-100 visible'
+                : 'opacity-0 invisible'}"
               style:left="{clampedPreviewX}px"
               style:transform="translateX(-50%)"
+              aria-hidden={!isPreviewing}
             >
               <!-- Video Frame Preview Card -->
               <div
@@ -610,11 +732,19 @@
                   src={assetFileUrl}
                   muted
                   playsinline
-                  preload="auto"
+                  preload="metadata"
+                  onseeked={handlePreviewSeeked}
                   class="h-full w-full object-contain pointer-events-none"
                   tabindex="-1"
                   aria-hidden="true"
                 ></video>
+                {#if activePreviewImg}
+                  <img
+                    src={activePreviewImg}
+                    alt=""
+                    class="absolute inset-0 h-full w-full object-contain pointer-events-none"
+                  />
+                {/if}
               </div>
 
               <!-- Timestamp Bubble (e.g. 46:06) -->
